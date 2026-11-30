@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { describe, expect, it } from "vitest";
 import type { AppBindings } from "../config/types.js";
-import type { ProposalQueue } from "../queue/types.js";
+import type { Sender } from "../sender/types.js";
 import { guardFreeProposals } from "./auth.js";
 
 const TOKEN = "webhook-secret";
@@ -11,7 +11,7 @@ const app = new Hono<{ Bindings: AppBindings }>();
 app.post("/propose", guardFreeProposals, (c) => c.body(null, 202));
 
 async function status(env: Record<string, string>, authorization?: string): Promise<number> {
-	const bindings: AppBindings = { ...env, PROPOSAL_QUEUE: {} as ProposalQueue };
+	const bindings: AppBindings = { ...env, SENDER: {} as Sender };
 	const headers: Record<string, string> = authorization === undefined ? {} : { authorization };
 	const response = await app.request("/propose", { method: "POST", headers }, bindings);
 	return response.status;

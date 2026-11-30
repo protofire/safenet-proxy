@@ -1,8 +1,7 @@
 import {
-	type Account,
 	type Address,
 	createPublicClient,
-	createWalletClient,
+	encodeFunctionData,
 	type Hex,
 	http,
 	type PublicClient,
@@ -46,17 +45,11 @@ export function usdcBalance(client: PublicClient, owner: Address): Promise<bigin
 	return client.readContract({ address: USDC_ADDRESS, abi: USDC_FUNCTIONS, functionName: "balanceOf", args: [owner] });
 }
 
-export async function settleAuthorization(
-	rpcUrl: string,
-	account: Account,
-	authorization: Authorization,
-	signature: Hex,
-): Promise<Hex> {
-	const client = createWalletClient({ chain: CHECKS_CHAIN, account, transport: http(rpcUrl) });
+// Calldata for USDC.transferWithAuthorization; anyone may submit it, the relayer does.
+export function encodeTransferWithAuthorization(authorization: Authorization, signature: Hex): Hex {
 	const { r, s, v, yParity } = parseSignature(signature);
 	const { from, to, value, validAfter, validBefore, nonce } = authorization;
-	return client.writeContract({
-		address: USDC_ADDRESS,
+	return encodeFunctionData({
 		abi: USDC_FUNCTIONS,
 		functionName: "transferWithAuthorization",
 		args: [from, to, value, validAfter, validBefore, nonce, Number(v ?? BigInt(yParity + 27)), r, s],

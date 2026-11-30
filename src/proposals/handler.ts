@@ -3,18 +3,15 @@ import { type Address, isAddressEqual } from "viem";
 import { enabledSafes } from "../config/safes.js";
 import { configSchema } from "../config/schemas.js";
 import type { AppBindings, Config } from "../config/types.js";
-import { assertMessageAffordable } from "../queue/consumer.js";
-import type { QueueMessage } from "../queue/types.js";
 import { safeTransactionWithDomain, type TransactionEvent, transactionEventSchema } from "../safe/schemas.js";
 import { transactionDetails } from "../safe/service.js";
+import type { SafeTransactionWithDomain } from "../safe/types.js";
 import { handleError } from "../utils/errors.js";
+import { assertProposalsAffordable, buildProposalCalls, sendProposals } from "./proposer.js";
 
-export const handleProposal = async (
-	c: Context<{
-		Bindings: AppBindings;
-	}>,
-	sampled = false,
-) => {
+type AppContext = Context<{ Bindings: AppBindings }>;
+
+export const handleProposal = async (c: AppContext, sampled = false) => {
 	try {
 		const config = configSchema.parse(c.env);
 		if (sampled && config.SAMPLE_RATE < Math.random() * 100) {
@@ -58,16 +55,7 @@ export const handleProposal = async (
 			return c.json({ success: false, message: "Transaction not found" }, 404);
 		}
 
-		const message: QueueMessage = {
-			type: "TRANSACTION",
-			timestamp: Date.now(),
-			sampled,
-			data: details,
-		};
-
-		await assertMessageAffordable(config, message);
-		await c.env.PROPOSAL_QUEUE.send(message);
-
+		await propose(c, config, details, sampled);
 		return c.body(null, 202);
 	} catch (e: unknown) {
 		const { response, code } = handleError(e);
@@ -75,12 +63,7 @@ export const handleProposal = async (
 	}
 };
 
-export const handleTx = async (
-	c: Context<{
-		Bindings: AppBindings;
-	}>,
-	sampled = false,
-) => {
+export const handleTx = async (c: AppContext, sampled = false) => {
 	try {
 		const config = configSchema.parse(c.env);
 		if (sampled && config.SAMPLE_RATE >= Math.random() * 100) {
@@ -92,22 +75,22 @@ export const handleTx = async (
 			return c.body(null, 202);
 		}
 
-		const message: QueueMessage = {
-			type: "TRANSACTION",
-			timestamp: Date.now(),
-			sampled,
-			data: request.data,
-		};
-
-		await assertMessageAffordable(config, message);
-		await c.env.PROPOSAL_QUEUE.send(message);
-
+		await propose(c, config, request.data, sampled);
 		return c.body(null, 202);
 	} catch (e: unknown) {
 		const { response, code } = handleError(e);
 		return c.json(response, code);
 	}
 };
+
+// Hands the proposals to the relayer and returns once it accepted them, without waiting for mining.
+async function propose(c: AppContext, config: Config, details: SafeTransactionWithDomain, sampled: boolean) {
+	const calls = buildProposalCalls(config, details, sampled);
+	await assertProposalsAffordable(config, c.env.SENDER, calls);
+	for (const proposal of await sendProposals(c.env.SENDER, calls)) {
+		console.info(JSON.stringify({ event: "proposal_sent", safe: details.safe, sampled, ...proposal }));
+	}
+}
 
 function isWebhookTypeEnabled(config: Config, type: TransactionEvent["type"]): boolean {
 	return config.WEBHOOK_TYPE === type;

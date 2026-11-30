@@ -19,7 +19,11 @@ export type Check = {
 	auth_nonce: Hex | null;
 	payment_safe_tx_hash: Hex | null;
 	payment_tx_hash: Hex | null;
+	// OZ Relayer id of our settlement transaction (wallet path), while it is in flight.
+	payment_relay_id: string | null;
 	proposal_tx_hash: string | null;
+	// JSON ProposalRelay[]: one entry per proposal transaction handed to the relayer.
+	proposal_relays: string | null;
 	status: CheckStatus;
 	attempts: number;
 	last_error: string | null;
@@ -44,8 +48,28 @@ export type NewCheck = Pick<
 >;
 
 export type CheckUpdate = Partial<
-	Pick<Check, "status" | "payment_tx_hash" | "proposal_tx_hash" | "attempts" | "last_error">
+	Pick<
+		Check,
+		| "status"
+		| "payment_tx_hash"
+		| "payment_relay_id"
+		| "proposal_tx_hash"
+		| "proposal_relays"
+		| "attempts"
+		| "last_error"
+	>
 >;
+
+// A proposal transaction of a check. relayTxId is null until it is (re)sent; landed once mined successfully.
+export type ProposalRelay = {
+	chainId: number;
+	to: Address;
+	data: Hex;
+	gasLimit: string;
+	relayTxId: string | null;
+	hash: Hex | null;
+	landed: boolean;
+};
 
 export type CheckRequest = z.output<typeof checkRequestSchema>;
 export type Eip3009Payment = z.output<typeof eip3009PaymentSchema>;

@@ -1,21 +1,26 @@
 import { Hono } from "hono";
-import { type Address, zeroAddress } from "viem";
+import { type Address, decodeFunctionData, getAddress, zeroAddress } from "viem";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppBindings } from "../config/types.js";
-import type { QueueMessage } from "../queue/types.js";
 import type { SafeTransactionWithDomain } from "../safe/types.js";
+import { SenderRejectedError, SenderUnavailableError } from "../sender/errors.js";
+import type { Sender, SenderTransaction } from "../sender/types.js";
+import { BETA_CONSENSUS_FUNCTIONS, CONSENSUS_FUNCTIONS } from "../utils/abis.js";
 import { InsufficientBalanceError } from "../utils/errors.js";
 import { handleProposal, handleTx } from "./handler.js";
 
-const { enabledSafes, transactionDetails, assertMessageAffordable } = vi.hoisted(() => ({
+const { enabledSafes, transactionDetails, assertProposalsAffordable } = vi.hoisted(() => ({
 	enabledSafes: [] as Address[],
 	transactionDetails: vi.fn(),
-	assertMessageAffordable: vi.fn(),
+	assertProposalsAffordable: vi.fn(),
 }));
 
 vi.mock("../config/safes.js", () => ({ enabledSafes }));
 vi.mock("../safe/service.js", () => ({ transactionDetails }));
-vi.mock("../queue/consumer.js", () => ({ assertMessageAffordable }));
+vi.mock("./proposer.js", async (importOriginal) => ({
+	...(await importOriginal<typeof import("./proposer.js")>()),
+	assertProposalsAffordable,
+}));
 
 // ---- fixtures ---------------------------------------------------------------
 
@@ -39,14 +44,23 @@ const SAFE_TX: SafeTransactionWithDomain = {
 	chainId: 11155111n,
 };
 
+const CONSENSUS: Address = getAddress("0x00000000000000000000000000000000000c0ffe");
+const SAMPLED_OFF_CONSENSUS: Address = getAddress("0x0000000000000000000000000000000000000bad");
+const ORACLE: Address = "0x4444444444444444444444444444444444444444";
+
 const BASE_ENV = {
-	PRIVATE_KEY: "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+	OZ_URL: "https://oz.example.com",
+	OZ_API_KEY: "oz-api-key",
+	OZ_RELAYER_IDS: JSON.stringify({ "11155111": "sepolia" }),
 	SAFE_API_KEY: "some_random_api_key",
 	RPC_URLS: JSON.stringify({ "11155111": "https://sepolia.example.com" }),
 	TX_SERVICE_URLS: JSON.stringify({ "11155111": TX_SERVICE_URL }),
-	CONSENSUS_CONFIGS: JSON.stringify({ "11155111": [{ address: zeroAddress }] }),
+	CONSENSUS_CONFIGS: JSON.stringify({ "11155111": [{ address: CONSENSUS }] }),
 	CHAIN_IDS: "11155111",
 };
+
+// A proposal as handed to the relayer, with its calldata decoded.
+type Sent = { chainId: number; to: Address; oracle: unknown; transaction: unknown };
 
 const event = (type: string, address: Address = SAFE_ADDRESS, chainId = "11155111") => ({
 	type,
@@ -66,12 +80,14 @@ app.post("/sampled", (c) => handleProposal(c, true));
 app.post("/tx", (c) => handleTx(c));
 app.post("/tx-sampled", (c) => handleTx(c, true));
 
+let sender: { send: ReturnType<typeof vi.fn>; status: ReturnType<typeof vi.fn>; address: ReturnType<typeof vi.fn> };
+
 async function post(
 	path: string,
 	body: string,
 	env: Record<string, string> = {},
 	inheritBaseEnv = true,
-): Promise<QueueMessage[]> {
+): Promise<Sent[]> {
 	const { response, sent } = await request(path, body, env, inheritBaseEnv);
 	expect(response.status).toBe(202);
 	return sent;
@@ -82,35 +98,40 @@ async function request(
 	body: string,
 	env: Record<string, string> = {},
 	inheritBaseEnv = true,
-): Promise<{ response: Response; sent: QueueMessage[] }> {
-	const sent: QueueMessage[] = [];
+): Promise<{ response: Response; sent: Sent[] }> {
 	const bindings: AppBindings = {
 		...(inheritBaseEnv ? BASE_ENV : {}),
 		...env,
-		PROPOSAL_QUEUE: {
-			send: async (message: QueueMessage) => {
-				sent.push(message);
-			},
-		},
+		SENDER: sender as unknown as Sender,
 	};
 	const response = await app.request(path, { method: "POST", body }, bindings);
-	return { response, sent };
+	return { response, sent: sender.send.mock.calls.map(([chainId, tx]) => decodeSent(chainId, tx)) };
+}
+
+const CONSENSUS_ABI = [...BETA_CONSENSUS_FUNCTIONS, ...CONSENSUS_FUNCTIONS];
+
+function decodeSent(chainId: number, tx: SenderTransaction): Sent {
+	const { args } = decodeFunctionData({ abi: CONSENSUS_ABI, data: tx.data });
+	return { chainId, to: tx.to, oracle: args.length === 3 ? args[0] : undefined, transaction: args[args.length - 1] };
 }
 
 beforeEach(() => {
 	enabledSafes.length = 0;
 	transactionDetails.mockReset();
 	transactionDetails.mockResolvedValue(SAFE_TX);
-	assertMessageAffordable.mockReset();
-	assertMessageAffordable.mockResolvedValue(undefined);
+	assertProposalsAffordable.mockReset();
+	assertProposalsAffordable.mockResolvedValue(undefined);
+	sender = { send: vi.fn().mockResolvedValue("oz-tx-1"), status: vi.fn(), address: vi.fn() };
+	vi.spyOn(console, "info").mockImplementation(() => {});
+	vi.spyOn(console, "error").mockImplementation(() => {});
 });
 
 // ---- tests ------------------------------------------------------------------
 
 describe("handleProposal — webhook types", () => {
-	it("queues executed transactions by default", async () => {
+	it("proposes executed transactions by default", async () => {
 		const sent = await post("/propose", JSON.stringify(event("EXECUTED_MULTISIG_TRANSACTION")));
-		expect(sent).toEqual([expect.objectContaining({ type: "TRANSACTION", data: SAFE_TX })]);
+		expect(sent).toEqual([expect.objectContaining({ transaction: SAFE_TX })]);
 	});
 
 	it("ignores pending transactions by default", async () => {
@@ -118,11 +139,11 @@ describe("handleProposal — webhook types", () => {
 		expect(sent).toEqual([]);
 	});
 
-	it("queues pending transactions when configured", async () => {
+	it("proposes pending transactions when configured", async () => {
 		const sent = await post("/propose", JSON.stringify(event("PENDING_MULTISIG_TRANSACTION")), {
 			WEBHOOK_TYPE: "PENDING_MULTISIG_TRANSACTION",
 		});
-		expect(sent).toEqual([expect.objectContaining({ type: "TRANSACTION", data: SAFE_TX })]);
+		expect(sent).toEqual([expect.objectContaining({ transaction: SAFE_TX })]);
 	});
 
 	it("ignores executed transactions when only pending transactions are configured", async () => {
@@ -150,7 +171,7 @@ describe("handleProposal — Transaction Service lookup", () => {
 		expect(transactionDetails).toHaveBeenCalledWith(TX_SERVICE_URL, undefined, 11155111n, SAFE_TX_HASH);
 	});
 
-	it("responds 422 and queues nothing for chains without a configured Transaction Service", async () => {
+	it("responds 422 and sends nothing for chains without a configured Transaction Service", async () => {
 		const { response, sent } = await request(
 			"/propose",
 			JSON.stringify(event("EXECUTED_MULTISIG_TRANSACTION", SAFE_ADDRESS, "1")),
@@ -160,7 +181,7 @@ describe("handleProposal — Transaction Service lookup", () => {
 		expect(sent).toEqual([]);
 	});
 
-	it("responds 404 and queues nothing when the transaction cannot be fetched", async () => {
+	it("responds 404 and sends nothing when the transaction cannot be fetched", async () => {
 		transactionDetails.mockResolvedValue(null);
 		const { response, sent } = await request("/propose", JSON.stringify(event("EXECUTED_MULTISIG_TRANSACTION")));
 		expect(response.status).toBe(404);
@@ -169,8 +190,8 @@ describe("handleProposal — Transaction Service lookup", () => {
 });
 
 describe("handleProposal — funding", () => {
-	it("responds 402 and queues nothing when the transaction cannot be paid for", async () => {
-		assertMessageAffordable.mockRejectedValue(new InsufficientBalanceError("sponsor is broke"));
+	it("responds 402 and sends nothing when the transaction cannot be paid for", async () => {
+		assertProposalsAffordable.mockRejectedValue(new InsufficientBalanceError("sponsor is broke"));
 
 		const { response, sent } = await request("/propose", JSON.stringify(event("EXECUTED_MULTISIG_TRANSACTION")));
 
@@ -184,7 +205,7 @@ describe("handleProposal — enabled Safes", () => {
 	// A sample rate of 100 ensures sampled requests are never dropped by sampling.
 	const SAMPLED_ENV = { SAMPLE_RATE: "100" };
 
-	it("queues transactions of an enabled Safe when sampled", async () => {
+	it("proposes transactions of an enabled Safe when sampled", async () => {
 		enabledSafes.push(SAFE_ADDRESS);
 		const sent = await post(
 			"/sampled",
@@ -214,7 +235,7 @@ describe("handleProposal — enabled Safes", () => {
 		expect(sent).toEqual([]);
 	});
 
-	it("queues transactions of a Safe that is not enabled when not sampled", async () => {
+	it("proposes transactions of a Safe that is not enabled when not sampled", async () => {
 		enabledSafes.push(OTHER_SAFE_ADDRESS);
 		const sent = await post("/propose", JSON.stringify(event("EXECUTED_MULTISIG_TRANSACTION", SAFE_ADDRESS)));
 		expect(sent).toHaveLength(1);
@@ -225,12 +246,12 @@ describe("handleTx — enabled Safes", () => {
 	// A sample rate of 0 ensures sampled requests are never dropped by sampling.
 	const SAMPLED_ENV = { SAMPLE_RATE: "0" };
 
-	it("queues transactions of any Safe when no Safes are enabled", async () => {
+	it("proposes transactions of any Safe when no Safes are enabled", async () => {
 		const sent = await post("/tx-sampled", serializeTx(SAFE_TX), SAMPLED_ENV);
-		expect(sent).toEqual([expect.objectContaining({ type: "TRANSACTION", data: SAFE_TX })]);
+		expect(sent).toEqual([expect.objectContaining({ transaction: SAFE_TX })]);
 	});
 
-	it("queues transactions of an enabled Safe when sampled", async () => {
+	it("proposes transactions of an enabled Safe when sampled", async () => {
 		enabledSafes.push(SAFE_ADDRESS);
 		const sent = await post("/tx-sampled", serializeTx(SAFE_TX), SAMPLED_ENV);
 		expect(sent).toHaveLength(1);
@@ -242,7 +263,7 @@ describe("handleTx — enabled Safes", () => {
 		expect(sent).toEqual([]);
 	});
 
-	it("queues transactions of a Safe that is not enabled when not sampled", async () => {
+	it("proposes transactions of a Safe that is not enabled when not sampled", async () => {
 		enabledSafes.push(OTHER_SAFE_ADDRESS);
 		const sent = await post("/tx", serializeTx(SAFE_TX));
 		expect(sent).toHaveLength(1);
@@ -250,8 +271,8 @@ describe("handleTx — enabled Safes", () => {
 });
 
 describe("handleTx — funding", () => {
-	it("responds 402 and queues nothing when the transaction cannot be paid for", async () => {
-		assertMessageAffordable.mockRejectedValue(new InsufficientBalanceError("sponsor is broke"));
+	it("responds 402 and sends nothing when the transaction cannot be paid for", async () => {
+		assertProposalsAffordable.mockRejectedValue(new InsufficientBalanceError("sponsor is broke"));
 
 		const { response, sent } = await request("/tx", serializeTx(SAFE_TX));
 
@@ -261,26 +282,57 @@ describe("handleTx — funding", () => {
 	});
 });
 
-describe("sampled flag", () => {
-	it("marks proposals from the sampled endpoint as sampled", async () => {
-		const sent = await post("/sampled", JSON.stringify(event("EXECUTED_MULTISIG_TRANSACTION")), {
-			SAMPLE_RATE: "100",
-		});
-		expect(sent).toEqual([expect.objectContaining({ sampled: true })]);
+describe("consensus contracts", () => {
+	const TWO_CONSENSUS_ENV = {
+		SAMPLE_RATE: "100",
+		CONSENSUS_CONFIGS: JSON.stringify({
+			"11155111": [
+				{ address: CONSENSUS, oracle: ORACLE },
+				{ address: SAMPLED_OFF_CONSENSUS, disableSampled: true },
+			],
+		}),
+	};
+
+	it("sends one relayer transaction per consensus contract, via the oracle when configured", async () => {
+		const sent = await post("/propose", JSON.stringify(event("EXECUTED_MULTISIG_TRANSACTION")), TWO_CONSENSUS_ENV);
+		expect(sent).toEqual([
+			{ chainId: 11155111, to: CONSENSUS, oracle: ORACLE, transaction: SAFE_TX },
+			{ chainId: 11155111, to: SAMPLED_OFF_CONSENSUS, oracle: undefined, transaction: SAFE_TX },
+		]);
 	});
 
-	it("marks proposals from the regular endpoint as not sampled", async () => {
-		const sent = await post("/propose", JSON.stringify(event("EXECUTED_MULTISIG_TRANSACTION")));
-		expect(sent).toEqual([expect.objectContaining({ sampled: false })]);
+	it("gives oracle proposals a higher gas limit", async () => {
+		await post("/propose", JSON.stringify(event("EXECUTED_MULTISIG_TRANSACTION")), TWO_CONSENSUS_ENV);
+		const [[, oracleTx], [, directTx]] = sender.send.mock.calls as [number, SenderTransaction][];
+		expect(oracleTx.gasLimit).toBeGreaterThan(directTx.gasLimit ?? 0n);
 	});
 
-	it("marks transactions from the sampled endpoint as sampled", async () => {
-		const sent = await post("/tx-sampled", serializeTx(SAFE_TX), { SAMPLE_RATE: "0" });
-		expect(sent).toEqual([expect.objectContaining({ sampled: true })]);
+	it("skips contracts that disabled sampled transactions for /sampled", async () => {
+		const sent = await post("/sampled", JSON.stringify(event("EXECUTED_MULTISIG_TRANSACTION")), TWO_CONSENSUS_ENV);
+		expect(sent.map((s) => s.to)).toEqual([CONSENSUS]);
 	});
 
-	it("marks transactions from the regular endpoint as not sampled", async () => {
-		const sent = await post("/tx", serializeTx(SAFE_TX));
-		expect(sent).toEqual([expect.objectContaining({ sampled: false })]);
+	it("skips contracts that disabled sampled transactions for sampled /tx", async () => {
+		const sent = await post("/tx-sampled", serializeTx(SAFE_TX), { ...TWO_CONSENSUS_ENV, SAMPLE_RATE: "0" });
+		expect(sent.map((s) => s.to)).toEqual([CONSENSUS]);
+	});
+});
+
+describe("relayer errors", () => {
+	it("responds 503 when the relayer is unreachable, so the webhook is retried", async () => {
+		sender.send.mockRejectedValue(new SenderUnavailableError("OZ Relayer POST /x failed: timed out"));
+		const { response } = await request("/propose", JSON.stringify(event("EXECUTED_MULTISIG_TRANSACTION")));
+		expect(response.status).toBe(503);
+	});
+
+	it("responds 502 when the relayer refuses the transaction", async () => {
+		sender.send.mockRejectedValue(new SenderRejectedError("OZ Relayer POST /x returned 400", 400));
+		const { response } = await request("/tx", serializeTx(SAFE_TX));
+		expect(response.status).toBe(502);
+	});
+
+	it("returns once the relayer accepted the transaction, without polling its status", async () => {
+		await post("/propose", JSON.stringify(event("EXECUTED_MULTISIG_TRANSACTION")));
+		expect(sender.status).not.toHaveBeenCalled();
 	});
 });

@@ -38,6 +38,7 @@ const ENV = {
 	FEE_COLLECTOR,
 	RPC_URLS: JSON.stringify({ [CHECKS_CHAIN_ID]: "https://arbitrum.example.com" }),
 	TX_SERVICE_URLS: JSON.stringify({ [CHECKS_CHAIN_ID]: "https://tx-arbitrum.example.com" }),
+	OZ_RELAYER_IDS: JSON.stringify({ [CHECKS_CHAIN_ID]: "arbitrum" }),
 };
 
 const multisigTx = (overrides: Partial<MultisigTransaction> = {}): MultisigTransaction => ({
@@ -117,7 +118,11 @@ app.get("/v1/checks/:chainId/:safeTxHash", (c) => handleGetCheck(c));
 
 let store: CheckStore;
 
-const bindings = (): AppBindings => ({ ...ENV, PROPOSAL_QUEUE: { send: vi.fn() }, CHECKS_STORE: store });
+const bindings = (): AppBindings => ({
+	...ENV,
+	SENDER: { send: vi.fn(), status: vi.fn(), address: vi.fn() },
+	CHECKS_STORE: store,
+});
 
 async function postCheck(body: unknown) {
 	const response = await app.request(

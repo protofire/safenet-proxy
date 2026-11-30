@@ -6,17 +6,17 @@ export async function assertCanPayGas(
 	client: PublicClient,
 	chain: Chain,
 	sponsor: Address,
-	submissions: { gas: bigint }[],
+	transactions: { gasLimit: bigint }[],
 	maxFeePerGas: bigint,
 ): Promise<void> {
-	const required = submissions.reduce((sum, submission) => sum + submission.gas, 0n) * maxFeePerGas;
+	const required = transactions.reduce((sum, tx) => sum + tx.gasLimit, 0n) * maxFeePerGas;
 	if (required === 0n) {
 		return;
 	}
 	const balance = await client.getBalance({ address: sponsor });
 	if (balance < required) {
 		throw new InsufficientBalanceError(
-			`${sponsor} on chain ${chain.id} holds ${balance} ${chain.nativeCurrency.symbol} but needs at least ${required} ${chain.nativeCurrency.symbol} to pay for the batch`,
+			`${sponsor} on chain ${chain.id} holds ${balance} ${chain.nativeCurrency.symbol} but needs at least ${required} ${chain.nativeCurrency.symbol} to pay for the proposals`,
 		);
 	}
 }
@@ -43,7 +43,7 @@ export async function assertCanPayOracleFees(
 			});
 			if (allowance < required) {
 				throw new InsufficientBalanceError(
-					`${proposer} on chain ${chain.id} has approved ${allowance} of token ${token} to oracle ${oracle} but needs at least ${required} to pay for the batch`,
+					`${proposer} on chain ${chain.id} has approved ${allowance} of token ${token} to oracle ${oracle} but needs at least ${required} to pay for the proposals`,
 				);
 			}
 			requiredByToken.set(token, (requiredByToken.get(token) ?? 0n) + required);
@@ -59,7 +59,7 @@ export async function assertCanPayOracleFees(
 			});
 			if (balance < required) {
 				throw new InsufficientBalanceError(
-					`${proposer} on chain ${chain.id} holds ${balance} of token ${token} but needs at least ${required} of token ${token} to pay for the batch`,
+					`${proposer} on chain ${chain.id} holds ${balance} of token ${token} but needs at least ${required} of token ${token} to pay for the proposals`,
 				);
 			}
 		}),

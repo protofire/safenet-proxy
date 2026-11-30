@@ -1,5 +1,6 @@
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { ZodError } from "zod";
+import { SenderRejectedError, SenderUnavailableError } from "../sender/errors.js";
 
 export class InsufficientBalanceError extends Error {
 	constructor(message: string) {
@@ -18,6 +19,21 @@ export const handleError = (error: unknown) => {
 				message: error.message,
 			},
 			code: 402 as ContentfulStatusCode,
+		};
+	}
+	// 503 so webhooks retry later; nothing was necessarily sent.
+	if (error instanceof SenderUnavailableError) {
+		console.error(error.message);
+		return {
+			response: { success: false, message: "Transaction relayer is unavailable" },
+			code: 503 as ContentfulStatusCode,
+		};
+	}
+	if (error instanceof SenderRejectedError) {
+		console.error(error.message);
+		return {
+			response: { success: false, message: "Transaction relayer refused the transaction" },
+			code: 502 as ContentfulStatusCode,
 		};
 	}
 	if (error instanceof ZodError) {

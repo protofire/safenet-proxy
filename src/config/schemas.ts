@@ -1,6 +1,6 @@
 import z from "zod";
 import { transactionEventTypeSchema } from "../safe/schemas.js";
-import { bigintStringSchema, checkedAddressSchema, hexDataSchema } from "../utils/schemas.js";
+import { checkedAddressSchema } from "../utils/schemas.js";
 import { supportedChains } from "./chains.js";
 
 export const supportedChainsSchema = z.coerce
@@ -17,19 +17,17 @@ export const consensusConfigSchema = z.object({
 	disableSampled: z.boolean().default(false),
 });
 
-export const relayingSafeConfigSchema = z.object({
-	safe: checkedAddressSchema,
-	multiSend: checkedAddressSchema,
-});
-
 export const configSchema = z
 	.object({
-		PRIVATE_KEY: hexDataSchema,
+		// OpenZeppelin Relayer that signs and sends every transaction (the proxy holds no key).
+		OZ_URL: z.url(),
+		OZ_API_KEY: z.string().min(1),
+		// Chain ID → OZ relayer id, e.g. {"100":"gnosis","42161":"arbitrum"}.
+		OZ_RELAYER_IDS: jsonStringToRecord(z.string().min(1)),
 		SAFE_API_KEY: z.string().optional(),
 		RPC_URLS: jsonStringToRecord(z.url()),
 		TX_SERVICE_URLS: jsonStringToRecord(z.url()),
 		CONSENSUS_CONFIGS: jsonStringToRecord(z.array(consensusConfigSchema).nonempty()),
-		RELAYING_SAFES: jsonStringToRecord(relayingSafeConfigSchema).default({}),
 		CHAIN_IDS: z.preprocess((val) => {
 			const str = typeof val === "string" ? val : "11155111";
 			return str.split(",").map((s) => s.trim());
@@ -37,10 +35,6 @@ export const configSchema = z
 		SAMPLE_RATE: z.coerce.number().default(10),
 		// Safe transaction service webhook type that should be processed.
 		WEBHOOK_TYPE: transactionEventTypeSchema.default("EXECUTED_MULTISIG_TRANSACTION"),
-		// Maximum gas for a single batched execTransaction submitted through a relaying Safe,
-		// to stay well clear of the chain's block gas limit. Proposals are packed into as few
-		// MultiSend batches as fit under this limit.
-		MAX_BATCH_GAS: bigintStringSchema.default(5_000_000n),
 	})
 	.superRefine((config, ctx) => {
 		for (const id of config.CHAIN_IDS) {
@@ -52,6 +46,9 @@ export const configSchema = z
 					code: "custom",
 					message: `CONSENSUS_CONFIGS missing entry for chain ${id}`,
 				});
+			}
+			if (config.OZ_RELAYER_IDS[String(id)] === undefined) {
+				ctx.addIssue({ code: "custom", message: `OZ_RELAYER_IDS missing entry for chain ${id}` });
 			}
 		}
 	});

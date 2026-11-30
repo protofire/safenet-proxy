@@ -19,7 +19,9 @@ CREATE TABLE IF NOT EXISTS checks (
 	auth_nonce TEXT UNIQUE,
 	payment_safe_tx_hash TEXT UNIQUE,
 	payment_tx_hash TEXT,
+	payment_relay_id TEXT,
 	proposal_tx_hash TEXT,
+	proposal_relays TEXT,
 	status TEXT NOT NULL,
 	attempts INTEGER NOT NULL DEFAULT 0,
 	last_error TEXT,
@@ -30,6 +32,9 @@ CREATE TABLE IF NOT EXISTS checks (
 CREATE INDEX IF NOT EXISTS checks_by_tx ON checks (chain_id, safe_tx_hash);
 CREATE INDEX IF NOT EXISTS checks_by_status ON checks (status);
 `;
+
+// Columns added after the first release, for stores created before them.
+const ADDED_COLUMNS = ["payment_relay_id TEXT", "proposal_relays TEXT"];
 
 export const nowSeconds = (): number => Math.floor(Date.now() / 1000);
 
@@ -44,6 +49,7 @@ export class CheckStore {
 		this.db = new Database(path);
 		this.db.pragma("journal_mode = WAL");
 		this.db.exec(SCHEMA);
+		this.addMissingColumns();
 	}
 
 	insertCheck(check: NewCheck): Check {
@@ -52,7 +58,9 @@ export class CheckStore {
 			...check,
 			id: randomUUID(),
 			payment_tx_hash: null,
+			payment_relay_id: null,
 			proposal_tx_hash: null,
+			proposal_relays: null,
 			status: "PENDING_PAYMENT",
 			attempts: 0,
 			last_error: null,
@@ -64,6 +72,10 @@ export class CheckStore {
 			.prepare(`INSERT INTO checks (${columns.join(", ")}) VALUES (${columns.map((c) => `@${c}`).join(", ")})`)
 			.run(row);
 		return row;
+	}
+
+	getCheck(id: string): Check | undefined {
+		return this.db.prepare("SELECT * FROM checks WHERE id = ?").get(id) as Check | undefined;
 	}
 
 	// Most recent check for a target transaction.
@@ -100,5 +112,17 @@ export class CheckStore {
 
 	close(): void {
 		this.db.close();
+	}
+
+	private addMissingColumns(): void {
+		const existing = new Set(
+			(this.db.prepare("PRAGMA table_info(checks)").all() as { name: string }[]).map((column) => column.name),
+		);
+		for (const definition of ADDED_COLUMNS) {
+			const [name] = definition.split(" ");
+			if (!existing.has(name)) {
+				this.db.exec(`ALTER TABLE checks ADD COLUMN ${definition}`);
+			}
+		}
 	}
 }

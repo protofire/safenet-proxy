@@ -36,6 +36,11 @@ export const checksConfigSchema = z
 		// Reuses the proxy's existing per-chain maps; both need an entry for 42161.
 		RPC_URLS: jsonRecord,
 		TX_SERVICE_URLS: jsonRecord,
+		// Settlement is sent through the OZ relayer for the checks chain.
+		OZ_RELAYER_IDS: jsonRecord.refine(
+			(ids) => ids[String(CHECKS_CHAIN_ID)] !== undefined,
+			`OZ_RELAYER_IDS needs an entry for chain ${CHECKS_CHAIN_ID}`,
+		),
 	})
 	.transform((env) => ({
 		feeCollector: env.FEE_COLLECTOR,
