@@ -36,6 +36,10 @@ export const checksConfigSchema = z
 		// Reuses the proxy's existing per-chain maps; both need an entry for 42161.
 		RPC_URLS: jsonRecord,
 		TX_SERVICE_URLS: jsonRecord,
+		// safe-client-gateway that screens payers against the sanctions list before payment.
+		GATEWAY_URL: z.url(),
+		// The gateway's AUTH_TOKEN (sent as "Authorization: Basic <token>").
+		GATEWAY_AUTH: z.string().min(1),
 		// Settlement is sent through the OZ relayer for the checks chain.
 		OZ_RELAYER_IDS: jsonRecord.refine(
 			(ids) => ids[String(CHECKS_CHAIN_ID)] !== undefined,
@@ -48,6 +52,7 @@ export const checksConfigSchema = z
 		safeApiKey: env.SAFE_API_KEY,
 		rpcUrl: z.url().parse(env.RPC_URLS[String(CHECKS_CHAIN_ID)]),
 		txServiceUrl: z.url().parse(env.TX_SERVICE_URLS[String(CHECKS_CHAIN_ID)]),
+		gateway: { url: env.GATEWAY_URL, auth: env.GATEWAY_AUTH },
 	}));
 
 export type ChecksConfig = z.output<typeof checksConfigSchema>;

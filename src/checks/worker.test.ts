@@ -67,6 +67,7 @@ const CHECKS_CONFIG: ChecksConfig = {
 	safeApiKey: undefined,
 	rpcUrl: "https://arbitrum.example.com",
 	txServiceUrl: "https://tx-arbitrum.example.com",
+	gateway: { url: "https://gateway.example.com", auth: "gateway-token" },
 };
 const PROXY_CONFIG = configSchema.parse({
 	OZ_URL: "https://oz.example.com/",

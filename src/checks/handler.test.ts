@@ -39,7 +39,17 @@ const ENV = {
 	RPC_URLS: JSON.stringify({ [CHECKS_CHAIN_ID]: "https://arbitrum.example.com" }),
 	TX_SERVICE_URLS: JSON.stringify({ [CHECKS_CHAIN_ID]: "https://tx-arbitrum.example.com" }),
 	OZ_RELAYER_IDS: JSON.stringify({ [CHECKS_CHAIN_ID]: "arbitrum" }),
+	GATEWAY_URL: "https://gateway.example.com",
+	GATEWAY_AUTH: "gateway-token",
 };
+
+const SCREEN_URL = `https://gateway.example.com/v1/chains/${CHECKS_CHAIN_ID}/sanctions/screen`;
+
+// The gateway's screening endpoint (the only fetch left unmocked in this file).
+const gateway = vi.fn<(url: string, init: RequestInit) => Promise<Response>>();
+const gatewayAnswers = (status: number, body: unknown) =>
+	gateway.mockImplementation(async () => new Response(JSON.stringify(body), { status }));
+const screenedAddresses = () => gateway.mock.calls.map(([url, init]) => ({ url, ...JSON.parse(init.body as string) }));
 
 const multisigTx = (overrides: Partial<MultisigTransaction> = {}): MultisigTransaction => ({
 	safe: SAFE,
@@ -147,12 +157,17 @@ beforeEach(() => {
 		[SAFE_TX_HASH]: multisigTx(),
 		[PAYMENT_SAFE_TX_HASH]: multisigTx({ to: USDC_ADDRESS, data: feeTransfer() }),
 	});
+	gateway.mockReset();
+	gatewayAnswers(200, { result: "clear", list: null });
+	vi.stubGlobal("fetch", gateway);
 	vi.spyOn(console, "info").mockImplementation(() => {});
+	vi.spyOn(console, "warn").mockImplementation(() => {});
 });
 
 afterEach(() => {
 	store.close();
 	vi.restoreAllMocks();
+	vi.unstubAllGlobals();
 });
 
 // ---- tests ------------------------------------------------------------------
@@ -172,6 +187,107 @@ describe("GET /v1/quote/:chainId", () => {
 	it("rejects other chains", async () => {
 		const response = await app.request("/v1/quote/1", {}, bindings());
 		expect(response.status).toBe(400);
+	});
+
+	it("does not screen without safe and payer (backwards compatible)", async () => {
+		await app.request(`/v1/quote/${CHECKS_CHAIN_ID}`, {}, bindings());
+		expect(gateway).not.toHaveBeenCalled();
+	});
+
+	const quote = () =>
+		app.request(`/v1/quote/${CHECKS_CHAIN_ID}?safe=${SAFE.toLowerCase()}&payer=${owner.address}`, {}, bindings());
+
+	it("screens the payer and the Safe and returns the fee when clear", async () => {
+		const response = await quote();
+
+		expect(response.status).toBe(200);
+		expect(await response.json()).toMatchObject({ fee: "500000", feeCollector: FEE_COLLECTOR });
+		expect(screenedAddresses()).toEqual([
+			{ url: SCREEN_URL, addresses: [owner.address, SAFE], source: "safenet-check" },
+		]);
+	});
+
+	it("refuses a sanctioned address with 403 SANCTIONED", async () => {
+		gatewayAnswers(403, { code: "SANCTIONED", message: "One or more addresses cannot be accepted." });
+
+		const response = await quote();
+
+		expect(response.status).toBe(403);
+		expect(await response.json()).toMatchObject({ code: "SANCTIONED" });
+	});
+
+	it("refuses with 503 SCREENING_UNAVAILABLE when the gateway cannot screen", async () => {
+		gatewayAnswers(503, { code: "SCREENING_UNAVAILABLE" });
+
+		const response = await quote();
+
+		expect(response.status).toBe(503);
+		expect(await response.json()).toMatchObject({ code: "SCREENING_UNAVAILABLE" });
+	});
+
+	it.each([
+		["only a safe", `?safe=${SAFE}`],
+		["only a payer", `?payer=${SAFE}`],
+		["an invalid address", `?safe=${SAFE}&payer=0x1234`],
+	])("rejects %s with 400", async (_, query) => {
+		const response = await app.request(`/v1/quote/${CHECKS_CHAIN_ID}${query}`, {}, bindings());
+		expect(response.status).toBe(400);
+		expect(gateway).not.toHaveBeenCalled();
+	});
+});
+
+describe("POST /v1/checks screening", () => {
+	it("screens the authorization's sender and the Safe on the wallet path", async () => {
+		await postCheck(await walletBody());
+		expect(screenedAddresses()).toEqual([
+			{ url: SCREEN_URL, addresses: [owner.address, SAFE], source: "safenet-check" },
+		]);
+	});
+
+	it("screens the Safe as the payer on the Safe path", async () => {
+		await postCheck(safeBody());
+		expect(screenedAddresses()).toEqual([{ url: SCREEN_URL, addresses: [SAFE, SAFE], source: "safenet-check" }]);
+	});
+
+	it.each([
+		["a sanctions hit", 403, { code: "SANCTIONED" }, 403, "SANCTIONED"],
+		["an unavailable list", 503, { code: "SCREENING_UNAVAILABLE" }, 503, "SCREENING_UNAVAILABLE"],
+		["a gateway error", 500, {}, 503, "SCREENING_UNAVAILABLE"],
+	])("refuses on %s and stores nothing, so no payment is taken", async (_, gatewayStatus, body, status, code) => {
+		gatewayAnswers(gatewayStatus, body);
+
+		const response = await postCheck(await walletBody());
+
+		expect(response.status).toBe(status);
+		expect(response.json).toMatchObject({ success: false, code });
+		expect(store.getCheckByTx(CHECKS_CHAIN_ID, SAFE_TX_HASH)).toBeUndefined();
+	});
+
+	it("refuses with 503 when the gateway does not answer in time", async () => {
+		gateway.mockImplementation(async () => {
+			throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+		});
+
+		const response = await postCheck(safeBody());
+
+		expect(response).toMatchObject({ status: 503, json: { code: "SCREENING_UNAVAILABLE" } });
+		expect(store.getCheckByTx(CHECKS_CHAIN_ID, SAFE_TX_HASH)).toBeUndefined();
+	});
+
+	it("logs the refusal as JSON without secrets", async () => {
+		gatewayAnswers(403, { code: "SANCTIONED" });
+
+		await postCheck(await walletBody());
+
+		const [line] = vi.mocked(console.warn).mock.calls[0];
+		expect(JSON.parse(line as string)).toMatchObject({
+			event: "check_refused",
+			endpoint: "checks",
+			code: "SANCTIONED",
+			safe: SAFE,
+			payer: owner.address,
+		});
+		expect(line).not.toContain("gateway-token");
 	});
 });
 

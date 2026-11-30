@@ -1,3 +1,4 @@
+import { getAddress, isAddress } from "viem";
 import z from "zod";
 import { bigintStringSchema, checkedAddressSchema, hexDataSchema } from "../utils/schemas.js";
 
@@ -34,3 +35,16 @@ export const checkParamsSchema = z.object({
 	chainId: z.coerce.number().int(),
 	safeTxHash: bytes32Schema,
 });
+
+const queryAddressSchema = z
+	.string()
+	.refine((val) => isAddress(val, { strict: false }), "Value is not an address")
+	.transform((val) => getAddress(val));
+
+// Both or neither: with both, the quote screens them before the UI builds a payment.
+export const quoteQuerySchema = z
+	.object({ safe: queryAddressSchema.optional(), payer: queryAddressSchema.optional() })
+	.refine(
+		(query) => (query.safe === undefined) === (query.payer === undefined),
+		"safe and payer must be sent together",
+	);
