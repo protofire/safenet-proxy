@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-Safenet Proxy is a Node.js service that handles blockchain transaction proposals and multisig interactions. It provides endpoints for proposing and managing Safe multisig transactions across multiple blockchain networks, and is deployed as a container image to Kubernetes.
+Safenet Proxy is a Node.js service that handles blockchain transaction proposals and multisig interactions. It provides endpoints for proposing and managing Safe multisig transactions across multiple blockchain networks, and is deployed as a container image to Kubernetes. It holds no private key: every transaction is signed and sent by the shared OpenZeppelin Relayer (1.8.0) through its REST API.
 
 **Tech Stack:**
 - Node.js 22+ (served via `@hono/node-server`)
@@ -15,18 +15,22 @@ Safenet Proxy is a Node.js service that handles blockchain transaction proposals
 
 ```
 src/
-├── index.ts                 # Process entry point: config validation, queue, HTTP server, shutdown
+├── index.ts                 # Process entry point: config validation, sender, HTTP server, shutdown
 ├── app.ts                   # Hono app and route definitions
 ├── config/                  # Configuration and chain definitions
 │   ├── chains.ts           # Supported blockchain networks
+│   ├── clients.ts          # Read-only clients for the proposal chains
 │   ├── schemas.ts          # Zod validation schemas
 │   └── types.ts            # TypeScript type definitions
+├── sender/                 # OZ Relayer client: the only way the proxy sends transactions
+│   ├── oz.ts               # send / status / address over the OZ REST API
+│   └── outcome.ts          # Relayer status + on-chain receipt (OZ #817)
 ├── proposals/              # Transaction proposal handling
-│   └── handler.ts          # Proposal endpoints
-├── queue/                  # Batched submission of queued proposals
-│   ├── memory.ts           # In-process batching queue
-│   ├── consumer.ts         # Submits a batch of proposals on-chain
-│   └── funding.ts          # Payer balance/allowance checks
+│   ├── handler.ts          # Proposal endpoints
+│   └── proposer.ts         # Builds, funds-checks and sends proposals through the Sender
+├── checks/                 # Phase 2 POC: user-paid checks (worker, store, gateway screening)
+├── queue/
+│   └── funding.ts          # Relayer balance/allowance checks
 ├── safe/                   # Safe multisig interactions
 │   ├── service.ts          # Safe contract interactions
 │   ├── schemas.ts          # Safe-specific schemas
@@ -47,8 +51,9 @@ src/
 2. **Environment variables:**
    Copy `.env.example` to `.env` and fill it in. All variables are documented in the README;
    the required secrets are:
-   - `PRIVATE_KEY`: Private key for transaction signing
+   - `OZ_API_KEY`: OpenZeppelin Relayer API key (with `OZ_URL` and `OZ_RELAYER_IDS`)
    - `RPC_URLS`: JSON mapping of chain ID to RPC URL
+   - `GATEWAY_AUTH`: gateway service token, only when paid checks are on (with `GATEWAY_URL`)
 
 ## Development Workflow
 
@@ -86,7 +91,7 @@ The service ships as a container image built from the `Dockerfile` and is deploy
 Before deploying, ensure:
 - All checks pass: `npm run check`
 - Tests pass: `npm test`
-- Required secrets are provided as environment variables (PRIVATE_KEY, RPC_URLS)
+- Required secrets are provided as environment variables (OZ_API_KEY, RPC_URLS, and GATEWAY_AUTH with paid checks)
 
 ## Testing the Service
 
@@ -128,6 +133,8 @@ curl http://localhost:8787/propose \
 - Include relevant context in commit messages
 
 ### Security Considerations
+- The proxy holds no signing key; never add one. Transactions go through the Sender (`src/sender/`)
+- Never log the OZ API key or the gateway token
 - Private keys should never be committed to the repository
 - All secrets are provided as environment variables by the deployment; never hardcode them
 - Validate all external inputs with Zod schemas
@@ -135,9 +142,9 @@ curl http://localhost:8787/propose \
 
 ## Important Files for Claude
 
-- **src/index.ts** - Process entry point (config validation, queue wiring, HTTP server, graceful shutdown)
+- **src/index.ts** - Process entry point (config validation, sender wiring, HTTP server, graceful shutdown)
 - **src/app.ts** - Route definitions
-- **src/queue/memory.ts** - In-process batching queue
+- **src/sender/oz.ts** - OZ Relayer client
 - **Dockerfile** - Container image definition
 - **package.json** - Dependencies and npm scripts
 - **tsconfig.json** - TypeScript configuration
@@ -160,7 +167,7 @@ curl http://localhost:8787/propose \
 ### Working with Safe Contracts
 - Smart contract interactions are in `src/safe/service.ts`
 - Contract ABIs are defined in `src/utils/abis.ts`
-- Use Viem for reading and writing transactions
+- Use Viem for reading chain state and encoding calldata; send transactions through the Sender
 
 ## Git Branch Naming Convention
 
