@@ -6,17 +6,17 @@ export async function assertCanPayGas(
 	client: PublicClient,
 	chain: Chain,
 	sponsor: Address,
-	submissions: { gas: bigint }[],
+	transactions: { gasLimit: bigint }[],
 	maxFeePerGas: bigint,
 ): Promise<void> {
-	const required = submissions.reduce((sum, submission) => sum + submission.gas, 0n) * maxFeePerGas;
+	const required = transactions.reduce((sum, tx) => sum + tx.gasLimit, 0n) * maxFeePerGas;
 	if (required === 0n) {
 		return;
 	}
 	const balance = await client.getBalance({ address: sponsor });
 	if (balance < required) {
 		throw new InsufficientBalanceError(
-			`${sponsor} on chain ${chain.id} holds ${balance} ${chain.nativeCurrency.symbol} but needs at least ${required} ${chain.nativeCurrency.symbol} to pay for the batch`,
+			`${sponsor} on chain ${chain.id} holds ${balance} ${chain.nativeCurrency.symbol} but needs at least ${required} ${chain.nativeCurrency.symbol} to pay for the proposals`,
 		);
 	}
 }
@@ -43,7 +43,7 @@ export async function assertCanPayOracleFees(
 			});
 			if (allowance < required) {
 				throw new InsufficientBalanceError(
-					`${proposer} on chain ${chain.id} has approved ${allowance} of token ${token} to oracle ${oracle} but needs at least ${required} to pay for the batch`,
+					`${proposer} on chain ${chain.id} has approved ${allowance} of token ${token} to oracle ${oracle} but needs at least ${required} to pay for the proposals`,
 				);
 			}
 			requiredByToken.set(token, (requiredByToken.get(token) ?? 0n) + required);
@@ -59,14 +59,14 @@ export async function assertCanPayOracleFees(
 			});
 			if (balance < required) {
 				throw new InsufficientBalanceError(
-					`${proposer} on chain ${chain.id} holds ${balance} of token ${token} but needs at least ${required} of token ${token} to pay for the batch`,
+					`${proposer} on chain ${chain.id} holds ${balance} of token ${token} but needs at least ${required} of token ${token} to pay for the proposals`,
 				);
 			}
 		}),
 	);
 }
 
-async function readOracleFee(client: PublicClient, oracle: Address): Promise<{ token: Address; fee: bigint }> {
+export async function readOracleFee(client: PublicClient, oracle: Address): Promise<{ token: Address; fee: bigint }> {
 	const [token, fee] = await Promise.all([
 		client.readContract({ address: oracle, abi: ORACLE_FUNCTIONS, functionName: "FEE_TOKEN" }),
 		client.readContract({ address: oracle, abi: ORACLE_FUNCTIONS, functionName: "fee" }),
@@ -80,4 +80,27 @@ function countOccurrences<T>(items: T[]): Map<T, bigint> {
 		counts.set(item, (counts.get(item) ?? 0n) + 1n);
 	}
 	return counts;
+}
+
+export type OracleAllowanceShortfall = { oracle: Address; token: Address; fee: bigint; allowance: bigint };
+
+// Oracles whose fee the proposer has not approved for at least one proposal.
+export async function findOracleAllowanceShortfalls(
+	client: PublicClient,
+	proposer: Address,
+	oracles: Address[],
+): Promise<OracleAllowanceShortfall[]> {
+	const results = await Promise.all(
+		[...new Set(oracles)].map(async (oracle) => {
+			const { token, fee } = await readOracleFee(client, oracle);
+			const allowance = await client.readContract({
+				address: token,
+				abi: ERC20_FUNCTIONS,
+				functionName: "allowance",
+				args: [proposer, oracle],
+			});
+			return { oracle, token, fee, allowance };
+		}),
+	);
+	return results.filter((result) => result.allowance < result.fee);
 }

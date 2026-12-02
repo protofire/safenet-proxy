@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { configSchema } from "./schemas.js";
 
-const VALID_PRIVATE_KEY = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+const OZ_ENV = {
+	OZ_URL: "https://oz.example.com",
+	OZ_API_KEY: "oz-api-key",
+	OZ_RELAYER_IDS: JSON.stringify({ "1": "mainnet", "100": "gnosis", "11155111": "sepolia", "31337": "anvil" }),
+};
 const TEST_API_KEY = "some_random_api_key";
 const SEPOLIA_RPC = "https://sepolia.example.com";
 const MAINNET_RPC = "https://mainnet.example.com";
@@ -9,19 +13,17 @@ const SEPOLIA_TX_SERVICE = "https://tx-sepolia.example.com";
 const MAINNET_TX_SERVICE = "https://tx-mainnet.example.com";
 // Checksummed zero address accepted by checkedAddressSchema
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
-const RELAYING_SAFE_ENTRY = { safe: ZERO_ADDRESS, multiSend: ZERO_ADDRESS };
 
 const BASE_ENV = {
-	PRIVATE_KEY: VALID_PRIVATE_KEY,
+	...OZ_ENV,
 	SAFE_API_KEY: TEST_API_KEY,
 	RPC_URLS: JSON.stringify({ "11155111": SEPOLIA_RPC }),
 	TX_SERVICE_URLS: JSON.stringify({ "11155111": SEPOLIA_TX_SERVICE }),
 	CONSENSUS_CONFIGS: JSON.stringify({ "11155111": [{ address: ZERO_ADDRESS }] }),
-	RELAYING_SAFES: JSON.stringify({ "11155111": RELAYING_SAFE_ENTRY }),
 };
 
 const TWO_CHAIN_ENV = {
-	PRIVATE_KEY: VALID_PRIVATE_KEY,
+	...OZ_ENV,
 	SAFE_API_KEY: TEST_API_KEY,
 	CHAIN_IDS: "11155111,1",
 	RPC_URLS: JSON.stringify({ "11155111": SEPOLIA_RPC, "1": MAINNET_RPC }),
@@ -30,7 +32,6 @@ const TWO_CHAIN_ENV = {
 		"11155111": [{ address: ZERO_ADDRESS }],
 		"1": [{ address: ZERO_ADDRESS }],
 	}),
-	RELAYING_SAFES: JSON.stringify({ "11155111": RELAYING_SAFE_ENTRY, "1": RELAYING_SAFE_ENTRY }),
 };
 
 describe("configSchema — CHAIN_IDS", () => {
@@ -232,7 +233,7 @@ describe("configSchema — cross-field validation", () => {
 	it("accepts multiple consensus configs for a chain without multicall3 support", () => {
 		// Anvil (31337) does not have multicall3 configured
 		const result = configSchema.parse({
-			PRIVATE_KEY: VALID_PRIVATE_KEY,
+			...OZ_ENV,
 			SAFE_API_KEY: TEST_API_KEY,
 			CHAIN_IDS: "31337",
 			RPC_URLS: JSON.stringify({ "31337": SEPOLIA_RPC }),
@@ -242,94 +243,33 @@ describe("configSchema — cross-field validation", () => {
 		expect(result.CONSENSUS_CONFIGS["31337"]).toHaveLength(2);
 	});
 
-	it("succeeds when RELAYING_SAFES is missing an entry for a chain in CHAIN_IDS", () => {
-		const result = configSchema.parse({
-			...TWO_CHAIN_ENV,
-			RELAYING_SAFES: JSON.stringify({ "11155111": RELAYING_SAFE_ENTRY }), // 1 missing — falls back to a direct call
-		});
-		expect(result.RELAYING_SAFES).toEqual({ "11155111": RELAYING_SAFE_ENTRY });
+	it("fails when OZ_RELAYER_IDS is missing an entry for a chain in CHAIN_IDS", () => {
+		expect(() =>
+			configSchema.parse({
+				...TWO_CHAIN_ENV,
+				OZ_RELAYER_IDS: JSON.stringify({ "11155111": "sepolia" }), // 1 missing
+			}),
+		).toThrow(/OZ_RELAYER_IDS missing entry for chain 1/);
 	});
 });
 
-describe("configSchema — RELAYING_SAFES", () => {
-	it("parses a valid JSON string and checksums the safe and multiSend addresses", () => {
-		const safe = "0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed";
-		const multiSend = "0x6b175474e89094c44da98b954eedeac495271d0f";
-		const result = configSchema.parse({
-			...BASE_ENV,
-			RELAYING_SAFES: JSON.stringify({ "11155111": { safe, multiSend } }),
-		});
-		expect(result.RELAYING_SAFES).toEqual({
-			"11155111": {
-				safe: "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
-				multiSend: "0x6B175474E89094C44Da98b954EedeAC495271d0F",
-			},
-		});
+describe("configSchema — OZ Relayer", () => {
+	it("parses the relayer ids from a JSON string", () => {
+		const result = configSchema.parse({ ...BASE_ENV, OZ_RELAYER_IDS: JSON.stringify({ "11155111": "sepolia" }) });
+		expect(result.OZ_RELAYER_IDS).toEqual({ "11155111": "sepolia" });
 	});
 
-	it("accepts an already-parsed object (non-string pass-through)", () => {
-		const result = configSchema.parse({
-			...BASE_ENV,
-			RELAYING_SAFES: { "11155111": RELAYING_SAFE_ENTRY },
-		});
-		expect(result.RELAYING_SAFES).toEqual({ "11155111": RELAYING_SAFE_ENTRY });
+	it.each(["OZ_URL", "OZ_API_KEY", "OZ_RELAYER_IDS"] as const)("requires %s", (key) => {
+		const { [key]: _, ...env } = BASE_ENV;
+		expect(() => configSchema.parse(env)).toThrow();
 	});
 
-	it("rejects malformed JSON", () => {
-		expect(() => configSchema.parse({ ...BASE_ENV, RELAYING_SAFES: "not json" })).toThrow();
+	it("rejects an empty API key", () => {
+		expect(() => configSchema.parse({ ...BASE_ENV, OZ_API_KEY: "" })).toThrow();
 	});
 
-	it("rejects an entry with an invalid safe address", () => {
-		expect(() =>
-			configSchema.parse({
-				...BASE_ENV,
-				RELAYING_SAFES: JSON.stringify({ "11155111": { safe: "not-an-address", multiSend: ZERO_ADDRESS } }),
-			}),
-		).toThrow();
-	});
-
-	it("rejects an entry with an invalid multiSend address", () => {
-		expect(() =>
-			configSchema.parse({
-				...BASE_ENV,
-				RELAYING_SAFES: JSON.stringify({ "11155111": { safe: ZERO_ADDRESS, multiSend: "not-an-address" } }),
-			}),
-		).toThrow();
-	});
-
-	it("rejects an entry missing the multiSend address", () => {
-		expect(() =>
-			configSchema.parse({
-				...BASE_ENV,
-				RELAYING_SAFES: JSON.stringify({ "11155111": { safe: ZERO_ADDRESS } }),
-			}),
-		).toThrow();
-	});
-
-	it("defaults to an empty record when omitted entirely", () => {
-		const { RELAYING_SAFES, ...envWithoutRelayingSafes } = BASE_ENV;
-		const result = configSchema.parse(envWithoutRelayingSafes);
-		expect(result.RELAYING_SAFES).toEqual({});
-	});
-});
-
-describe("configSchema — MAX_BATCH_GAS", () => {
-	it("defaults to 5,000,000 when omitted", () => {
-		const result = configSchema.parse(BASE_ENV);
-		expect(result.MAX_BATCH_GAS).toBe(5_000_000n);
-	});
-
-	it("parses a custom value as a bigint", () => {
-		const result = configSchema.parse({ ...BASE_ENV, MAX_BATCH_GAS: "2500000" });
-		expect(result.MAX_BATCH_GAS).toBe(2_500_000n);
-	});
-
-	it("rejects a negative value", () => {
-		expect(() => configSchema.parse({ ...BASE_ENV, MAX_BATCH_GAS: "-1" })).toThrow();
-	});
-
-	it("rejects a non-numeric value", () => {
-		expect(() => configSchema.parse({ ...BASE_ENV, MAX_BATCH_GAS: "not-a-number" })).toThrow();
+	it("rejects an invalid URL", () => {
+		expect(() => configSchema.parse({ ...BASE_ENV, OZ_URL: "not a url" })).toThrow();
 	});
 });
 
